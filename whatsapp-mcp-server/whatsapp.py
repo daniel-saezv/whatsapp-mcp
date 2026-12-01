@@ -2,13 +2,81 @@ import sqlite3
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
+import os
 import os.path
+import re
+import sys
 import requests
 import json
 import audio
 
-MESSAGES_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge', 'store', 'messages.db')
-WHATSAPP_API_BASE_URL = "http://localhost:8080/api"
+BRIDGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'whatsapp-bridge')
+MESSAGES_DB_PATH = os.path.join(BRIDGE_DIR, 'store', 'messages.db')
+API_TOKEN_PATH = os.path.join(BRIDGE_DIR, 'store', 'api_token')
+WHATSAPP_API_BASE_URL = os.environ.get("WHATSAPP_API_BASE_URL", "http://127.0.0.1:8080/api")
+
+# Only files inside this directory can be sent. Must match the bridge's setting.
+MEDIA_OUTBOX_DIR = os.environ.get("WHATSAPP_MEDIA_DIR") or os.path.join(BRIDGE_DIR, 'store', 'outbox')
+
+# Upper bound for page sizes requested by the model
+MAX_LIMIT = 100
+
+
+def _log(*args) -> None:
+    """Log to stderr: stdout carries the MCP stdio protocol and must stay clean."""
+    print(*args, file=sys.stderr)
+
+
+def _api_token() -> str:
+    """Shared secret for the bridge's REST API (env var, or the file the bridge generates)."""
+    token = os.environ.get("WHATSAPP_BRIDGE_TOKEN", "").strip()
+    if token:
+        return token
+    try:
+        with open(API_TOKEN_PATH, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _bridge_post(url: str, payload: dict) -> requests.Response:
+    """POST JSON to the bridge with the bearer token."""
+    return requests.post(
+        url,
+        json=payload,
+        headers={"Authorization": f"Bearer {_api_token()}"},
+        timeout=120,
+    )
+
+
+def _check_media_path(media_path: str) -> Optional[str]:
+    """Return an error message unless media_path is a regular file inside the media outbox."""
+    outbox = os.path.realpath(MEDIA_OUTBOX_DIR)
+    resolved = os.path.realpath(media_path)
+    try:
+        inside = os.path.commonpath([outbox, resolved]) == outbox and resolved != outbox
+    except ValueError:  # different drives on Windows
+        inside = False
+    if not inside:
+        return f"Only files inside the media outbox can be sent: copy the file into {outbox} first"
+    if not os.path.isfile(resolved):
+        return f"Media file not found: {media_path}"
+    return None
+
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\u2028\u2029]")
+
+
+def _clean(text: Optional[str]) -> str:
+    """Render untrusted text on a single line so it cannot forge other messages' headers."""
+    if text is None:
+        return ""
+    text = str(text).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+    return _CONTROL_CHARS.sub(" ", text)
+
+
+def _clamp(limit: int) -> int:
+    return max(1, min(int(limit), MAX_LIMIT))
 
 @dataclass
 class Message:
@@ -62,20 +130,21 @@ def get_sender_name(sender_jid: str) -> str:
         
         result = cursor.fetchone()
         
-        # If no result, try looking for the number within JIDs
+        # If no result, try the direct-chat JID for that exact number. A substring
+        # match here could attribute a message to the wrong contact.
         if not result:
             # Extract the phone number part if it's a JID
             if '@' in sender_jid:
                 phone_part = sender_jid.split('@')[0]
             else:
                 phone_part = sender_jid
-                
+
             cursor.execute("""
                 SELECT name
                 FROM chats
-                WHERE jid LIKE ?
+                WHERE jid = ?
                 LIMIT 1
-            """, (f"%{phone_part}%",))
+            """, (f"{phone_part}@s.whatsapp.net",))
             
             result = cursor.fetchone()
         
@@ -85,7 +154,7 @@ def get_sender_name(sender_jid: str) -> str:
             return sender_jid
         
     except sqlite3.Error as e:
-        print(f"Database error while getting sender name: {e}")
+        _log(f"Database error while getting sender name: {e}")
         return sender_jid
     finally:
         if 'conn' in locals():
@@ -95,20 +164,23 @@ def format_message(message: Message, show_chat_info: bool = True) -> None:
     """Print a single message with consistent formatting."""
     output = ""
     
+    # Chat names, sender names, IDs and message bodies are all controlled by other
+    # people. They are flattened to one line so a message cannot fake extra
+    # "[date] From: Me: ..." lines, and the body is quoted to mark it as data.
     if show_chat_info and message.chat_name:
-        output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] Chat: {message.chat_name} "
+        output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] Chat: {_clean(message.chat_name)} "
     else:
         output += f"[{message.timestamp:%Y-%m-%d %H:%M:%S}] "
-        
+
     content_prefix = ""
     if hasattr(message, 'media_type') and message.media_type:
-        content_prefix = f"[{message.media_type} - Message ID: {message.id} - Chat JID: {message.chat_jid}] "
-    
+        content_prefix = f"[{_clean(message.media_type)} - Message ID: {_clean(message.id)} - Chat JID: {_clean(message.chat_jid)}] "
+
     try:
-        sender_name = get_sender_name(message.sender) if not message.is_from_me else "Me"
-        output += f"From: {sender_name}: {content_prefix}{message.content}\n"
+        sender_name = _clean(get_sender_name(message.sender)) if not message.is_from_me else "Me"
+        output += f"From: {sender_name}: {content_prefix}<<{_clean(message.content)}>>\n"
     except Exception as e:
-        print(f"Error formatting message: {e}")
+        _log(f"Error formatting message: {e}")
     return output
 
 def format_messages_list(messages: List[Message], show_chat_info: bool = True) -> None:
@@ -179,7 +251,8 @@ def list_messages(
             query_parts.append("WHERE " + " AND ".join(where_clauses))
             
         # Add pagination
-        offset = page * limit
+        limit = _clamp(limit)
+        offset = max(0, page) * limit
         query_parts.append("ORDER BY messages.timestamp DESC")
         query_parts.append("LIMIT ? OFFSET ?")
         params.extend([limit, offset])
@@ -216,7 +289,7 @@ def list_messages(
         return format_messages_list(result, show_chat_info=True)    
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        _log(f"Database error: {e}")
         return []
     finally:
         if 'conn' in locals():
@@ -264,7 +337,7 @@ def get_message_context(
             WHERE messages.chat_jid = ? AND messages.timestamp < ?
             ORDER BY messages.timestamp DESC
             LIMIT ?
-        """, (msg_data[7], msg_data[0], before))
+        """, (msg_data[7], msg_data[0], _clamp(before)))
         
         before_messages = []
         for msg in cursor.fetchall():
@@ -287,7 +360,7 @@ def get_message_context(
             WHERE messages.chat_jid = ? AND messages.timestamp > ?
             ORDER BY messages.timestamp ASC
             LIMIT ?
-        """, (msg_data[7], msg_data[0], after))
+        """, (msg_data[7], msg_data[0], _clamp(after)))
         
         after_messages = []
         for msg in cursor.fetchall():
@@ -309,7 +382,7 @@ def get_message_context(
         )
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        _log(f"Database error: {e}")
         raise
     finally:
         if 'conn' in locals():
@@ -361,7 +434,8 @@ def list_chats(
         query_parts.append(f"ORDER BY {order_by}")
         
         # Add pagination
-        offset = (page ) * limit
+        limit = _clamp(limit)
+        offset = max(0, page) * limit
         query_parts.append("LIMIT ? OFFSET ?")
         params.extend([limit, offset])
         
@@ -383,7 +457,7 @@ def list_chats(
         return result
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        _log(f"Database error: {e}")
         return []
     finally:
         if 'conn' in locals():
@@ -425,7 +499,7 @@ def search_contacts(query: str) -> List[Contact]:
         return result
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        _log(f"Database error: {e}")
         return []
     finally:
         if 'conn' in locals():
@@ -457,7 +531,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
             WHERE m.sender = ? OR c.jid = ?
             ORDER BY c.last_message_time DESC
             LIMIT ? OFFSET ?
-        """, (jid, jid, limit, page * limit))
+        """, (jid, jid, _clamp(limit), max(0, page) * _clamp(limit)))
         
         chats = cursor.fetchall()
         
@@ -476,7 +550,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         return result
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        _log(f"Database error: {e}")
         return []
     finally:
         if 'conn' in locals():
@@ -525,7 +599,7 @@ def get_last_interaction(jid: str) -> str:
         return format_message(message)
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        _log(f"Database error: {e}")
         return None
     finally:
         if 'conn' in locals():
@@ -573,7 +647,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         )
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        _log(f"Database error: {e}")
         return None
     finally:
         if 'conn' in locals():
@@ -597,9 +671,9 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
             FROM chats c
             LEFT JOIN messages m ON c.jid = m.chat_jid 
                 AND c.last_message_time = m.timestamp
-            WHERE c.jid LIKE ? AND c.jid NOT LIKE '%@g.us'
+            WHERE c.jid = ?
             LIMIT 1
-        """, (f"%{sender_phone_number}%",))
+        """, (f"{re.sub(r'[^0-9]', '', sender_phone_number)}@s.whatsapp.net",))
         
         chat_data = cursor.fetchone()
         
@@ -616,7 +690,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         )
         
     except sqlite3.Error as e:
-        print(f"Database error: {e}")
+        _log(f"Database error: {e}")
         return None
     finally:
         if 'conn' in locals():
@@ -634,7 +708,7 @@ def send_message(recipient: str, message: str) -> Tuple[bool, str]:
             "message": message,
         }
         
-        response = requests.post(url, json=payload)
+        response = _bridge_post(url, payload)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -659,8 +733,9 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         if not media_path:
             return False, "Media path must be provided"
         
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
+        path_error = _check_media_path(media_path)
+        if path_error:
+            return False, path_error
         
         url = f"{WHATSAPP_API_BASE_URL}/send"
         payload = {
@@ -668,7 +743,7 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = _bridge_post(url, payload)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -685,6 +760,7 @@ def send_file(recipient: str, media_path: str) -> Tuple[bool, str]:
         return False, f"Unexpected error: {str(e)}"
 
 def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
+    converted_path = None
     try:
         # Validate input
         if not recipient:
@@ -693,12 +769,15 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
         if not media_path:
             return False, "Media path must be provided"
         
-        if not os.path.isfile(media_path):
-            return False, f"Media file not found: {media_path}"
+        path_error = _check_media_path(media_path)
+        if path_error:
+            return False, path_error
 
         if not media_path.endswith(".ogg"):
             try:
-                media_path = audio.convert_to_opus_ogg_temp(media_path)
+                # Convert inside the outbox so the bridge accepts the result
+                converted_path = audio.convert_to_opus_ogg_temp(media_path, output_dir=MEDIA_OUTBOX_DIR)
+                media_path = converted_path
             except Exception as e:
                 return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}"
         
@@ -708,7 +787,7 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
             "media_path": media_path
         }
         
-        response = requests.post(url, json=payload)
+        response = _bridge_post(url, payload)
         
         # Check if the request was successful
         if response.status_code == 200:
@@ -723,6 +802,13 @@ def send_audio_message(recipient: str, media_path: str) -> Tuple[bool, str]:
         return False, f"Error parsing response: {response.text}"
     except Exception as e:
         return False, f"Unexpected error: {str(e)}"
+    finally:
+        # Do not leave converted copies of the audio lying around
+        if converted_path and os.path.exists(converted_path):
+            try:
+                os.unlink(converted_path)
+            except OSError:
+                pass
 
 def download_media(message_id: str, chat_jid: str) -> Optional[str]:
     """Download media from a message and return the local file path.
@@ -741,27 +827,27 @@ def download_media(message_id: str, chat_jid: str) -> Optional[str]:
             "chat_jid": chat_jid
         }
         
-        response = requests.post(url, json=payload)
+        response = _bridge_post(url, payload)
         
         if response.status_code == 200:
             result = response.json()
             if result.get("success", False):
                 path = result.get("path")
-                print(f"Media downloaded successfully: {path}")
+                _log(f"Media downloaded successfully: {path}")
                 return path
             else:
-                print(f"Download failed: {result.get('message', 'Unknown error')}")
+                _log(f"Download failed: {result.get('message', 'Unknown error')}")
                 return None
         else:
-            print(f"Error: HTTP {response.status_code} - {response.text}")
+            _log(f"Error: HTTP {response.status_code} - {response.text}")
             return None
             
     except requests.RequestException as e:
-        print(f"Request error: {str(e)}")
+        _log(f"Request error: {str(e)}")
         return None
     except json.JSONDecodeError:
-        print(f"Error parsing response: {response.text}")
+        _log(f"Error parsing response: {response.text}")
         return None
     except Exception as e:
-        print(f"Unexpected error: {str(e)}")
+        _log(f"Unexpected error: {str(e)}")
         return None

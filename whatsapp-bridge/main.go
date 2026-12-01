@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand"
+	"mime"
 	"net/http"
 	"os"
 	"os/signal"
@@ -49,7 +53,7 @@ type MessageStore struct {
 // Initialize message store
 func NewMessageStore() (*MessageStore, error) {
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll("store", 0700); err != nil {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
@@ -233,6 +237,13 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 
 	// Check if we have media to send
 	if mediaPath != "" {
+		// Only files inside the media outbox directory may be sent. This stops a
+		// caller (or a prompt-injected agent) from exfiltrating arbitrary local files.
+		mediaPath, err = resolveOutboxPath(mediaPath)
+		if err != nil {
+			return false, fmt.Sprintf("Refusing to send media: %v", err)
+		}
+
 		// Read media file
 		mediaData, err := os.ReadFile(mediaPath)
 		if err != nil {
@@ -346,7 +357,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 			}
 		case whatsmeow.MediaDocument:
 			msg.DocumentMessage = &waProto.DocumentMessage{
-				Title:         proto.String(mediaPath[strings.LastIndex(mediaPath, "/")+1:]),
+				Title:         proto.String(filepath.Base(mediaPath)),
 				Caption:       proto.String(message),
 				Mimetype:      proto.String(mimeType),
 				URL:           &resp.URL,
@@ -397,7 +408,8 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 
 	// Check for document message
 	if doc := msg.GetDocumentMessage(); doc != nil {
-		filename := doc.GetFileName()
+		// The file name is chosen by the sender: never trust it as a path.
+		filename := sanitizeFilename(doc.GetFileName())
 		if filename == "" {
 			filename = "document_" + time.Now().Format("20060102_150405")
 		}
@@ -461,11 +473,11 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			direction = "→"
 		}
 
-		// Log based on message type
+		// Log based on message type (message bodies are not written to the log)
 		if mediaType != "" {
-			fmt.Printf("[%s] %s %s: [%s: %s] %s\n", timestamp, direction, sender, mediaType, filename, content)
+			fmt.Printf("[%s] %s %s: [%s] (%d chars of text)\n", timestamp, direction, sender, mediaType, len(content))
 		} else if content != "" {
-			fmt.Printf("[%s] %s %s: %s\n", timestamp, direction, sender, content)
+			fmt.Printf("[%s] %s %s: (%d chars of text)\n", timestamp, direction, sender, len(content))
 		}
 	}
 }
@@ -562,7 +574,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	var err error
 
 	// First, check if we already have this file
-	chatDir := fmt.Sprintf("store/%s", strings.ReplaceAll(chatJID, ":", "_"))
+	chatDir := filepath.Join("store", sanitizeFilename(chatJID))
 	localPath := ""
 
 	// Get media info from the database
@@ -586,12 +598,21 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Create directory for the chat if it doesn't exist
-	if err := os.MkdirAll(chatDir, 0755); err != nil {
+	if err := os.MkdirAll(chatDir, 0700); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to create chat directory: %v", err)
 	}
 
-	// Generate a local path for the file
-	localPath = fmt.Sprintf("%s/%s", chatDir, filename)
+	// Generate a local path for the file. The stored name may come from an older
+	// database written before sanitisation existed, so clean it again here and
+	// make sure the result stays inside the chat directory.
+	filename = sanitizeFilename(filename)
+	if filename == "" {
+		filename = fmt.Sprintf("%s_%s", mediaType, sanitizeFilename(messageID))
+	}
+	localPath = filepath.Join(chatDir, filename)
+	if !isWithinDir(chatDir, localPath) {
+		return false, "", "", "", fmt.Errorf("refusing to write media outside %s", chatDir)
+	}
 
 	// Get absolute path
 	absPath, err := filepath.Abs(localPath)
@@ -647,7 +668,7 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	}
 
 	// Save the downloaded media to file
-	if err := os.WriteFile(localPath, mediaData, 0644); err != nil {
+	if err := os.WriteFile(localPath, mediaData, 0600); err != nil {
 		return false, "", "", "", fmt.Errorf("failed to save media file: %v", err)
 	}
 
@@ -676,9 +697,11 @@ func extractDirectPathFromURL(url string) string {
 }
 
 // Start a REST API server to expose the WhatsApp client functionality
-func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port int) {
+func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, addr string, token string) {
+	mux := http.NewServeMux()
+
 	// Handler for sending messages
-	http.HandleFunc("/api/send", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/send", requireAuth(token, func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -703,7 +726,7 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			return
 		}
 
-		fmt.Println("Received request to send message", req.Message, req.MediaPath)
+		fmt.Printf("Received request to send message to %s (media: %t)\n", req.Recipient, req.MediaPath != "")
 
 		// Send the message
 		success, message := sendWhatsAppMessage(client, req.Recipient, req.Message, req.MediaPath)
@@ -721,10 +744,10 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Success: success,
 			Message: message,
 		})
-	})
+	}))
 
 	// Handler for downloading media
-	http.HandleFunc("/api/download", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/download", requireAuth(token, func(w http.ResponseWriter, r *http.Request) {
 		// Only allow POST requests
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -772,15 +795,19 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 			Filename: filename,
 			Path:     path,
 		})
-	})
+	}))
 
 	// Start the server
-	serverAddr := fmt.Sprintf(":%d", port)
-	fmt.Printf("Starting REST API server on %s...\n", serverAddr)
+	fmt.Printf("Starting REST API server on %s (bearer token required)...\n", addr)
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
 	// Run server in a goroutine so it doesn't block
 	go func() {
-		if err := http.ListenAndServe(serverAddr, nil); err != nil {
+		if err := server.ListenAndServe(); err != nil {
 			fmt.Printf("REST API server error: %v\n", err)
 		}
 	}()
@@ -795,8 +822,22 @@ func main() {
 	dbLog := waLog.Stdout("Database", "INFO", true)
 
 	// Create directory for database if it doesn't exist
-	if err := os.MkdirAll("store", 0755); err != nil {
+	if err := os.MkdirAll("store", 0700); err != nil {
 		logger.Errorf("Failed to create store directory: %v", err)
+		return
+	}
+	// Tighten permissions on stores created by older versions: whatsapp.db holds
+	// the session keys for the account and messages.db holds every message.
+	tightenStorePermissions(logger)
+
+	// Shared secret that callers of the REST API must present
+	apiToken, err := loadOrCreateAPIToken()
+	if err != nil {
+		logger.Errorf("Failed to set up API token: %v", err)
+		return
+	}
+	if _, err := mediaOutboxDir(); err != nil {
+		logger.Errorf("Failed to set up media outbox directory: %v", err)
 		return
 	}
 
@@ -906,7 +947,7 @@ func main() {
 	fmt.Println("\n✓ Connected to WhatsApp! Type 'help' for commands.")
 
 	// Start REST API server
-	startRESTServer(client, messageStore, 8080)
+	startRESTServer(client, messageStore, apiListenAddr(), apiToken)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
@@ -1073,7 +1114,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				}
 
 				// Log the message content for debugging
-				logger.Infof("Message content: %v, Media Type: %v", content, mediaType)
+				logger.Debugf("History message: %d chars of text, Media Type: %v", len(content), mediaType)
 
 				// Skip messages with no content and no media
 				if content == "" && mediaType == "" {
@@ -1133,11 +1174,11 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					syncedCount++
 					// Log successful message storage
 					if mediaType != "" {
-						logger.Infof("Stored message: [%s] %s -> %s: [%s: %s] %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, filename, content)
+						logger.Debugf("Stored message: [%s] %s -> %s: [%s] (%d chars of text)",
+							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, mediaType, len(content))
 					} else {
-						logger.Infof("Stored message: [%s] %s -> %s: %s",
-							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, content)
+						logger.Debugf("Stored message: [%s] %s -> %s: (%d chars of text)",
+							timestamp.Format("2006-01-02 15:04:05"), sender, chatJID, len(content))
 					}
 				}
 			}
@@ -1345,4 +1386,204 @@ func placeholderWaveform(duration uint32) []byte {
 	}
 
 	return waveform
+}
+
+// ---------------------------------------------------------------------------
+// Security hardening helpers
+// ---------------------------------------------------------------------------
+
+const (
+	apiTokenFile      = "store/api_token"
+	defaultListenAddr = "127.0.0.1:8080"
+)
+
+// apiListenAddr returns the address the REST API listens on. It defaults to
+// loopback only; set WHATSAPP_BRIDGE_ADDR to override (at your own risk).
+func apiListenAddr() string {
+	if addr := strings.TrimSpace(os.Getenv("WHATSAPP_BRIDGE_ADDR")); addr != "" {
+		return addr
+	}
+	return defaultListenAddr
+}
+
+// loadOrCreateAPIToken returns the shared secret that callers of the REST API
+// must send as "Authorization: Bearer <token>". It comes from the
+// WHATSAPP_BRIDGE_TOKEN environment variable, or from store/api_token, which is
+// generated (mode 0600) on first start. The Python MCP server reads the same file.
+func loadOrCreateAPIToken() (string, error) {
+	if token := strings.TrimSpace(os.Getenv("WHATSAPP_BRIDGE_TOKEN")); token != "" {
+		return token, nil
+	}
+	if data, err := os.ReadFile(apiTokenFile); err == nil {
+		if token := strings.TrimSpace(string(data)); token != "" {
+			return token, nil
+		}
+	}
+	buf := make([]byte, 32)
+	if _, err := cryptorand.Read(buf); err != nil {
+		return "", fmt.Errorf("failed to generate token: %v", err)
+	}
+	token := hex.EncodeToString(buf)
+	if err := os.WriteFile(apiTokenFile, []byte(token), 0600); err != nil {
+		return "", fmt.Errorf("failed to write %s: %v", apiTokenFile, err)
+	}
+	return token, nil
+}
+
+// requireAuth wraps a handler so that it only accepts authenticated JSON POST
+// requests that do not come from a web page. Requiring a JSON content type and
+// rejecting any Origin header blocks cross-site requests from browsers; the
+// bearer token blocks every other local or network caller.
+func requireAuth(token string, next http.HandlerFunc) http.HandlerFunc {
+	expected := []byte("Bearer " + token)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get("Origin") != "" {
+			http.Error(w, "Browser requests are not allowed", http.StatusForbidden)
+			return
+		}
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expected) != 1 {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		next(w, r)
+	}
+}
+
+// mediaOutboxDir returns the only directory files may be sent from, creating it
+// if needed. It is WHATSAPP_MEDIA_DIR (use an absolute path) or store/outbox.
+func mediaOutboxDir() (string, error) {
+	dir := strings.TrimSpace(os.Getenv("WHATSAPP_MEDIA_DIR"))
+	if dir == "" {
+		dir = filepath.Join("store", "outbox")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return "", err
+	}
+	return filepath.Abs(dir)
+}
+
+// resolveOutboxPath checks that p is a regular file inside the media outbox
+// directory and returns its absolute path. Every path component below the
+// outbox is checked with Lstat, and symlinks, junctions and other special files
+// are refused, so a link placed in the outbox cannot point outside it.
+// (filepath.EvalSymlinks is deliberately not used: it fails on some Windows
+// machines even for ordinary folders.)
+func resolveOutboxPath(p string) (string, error) {
+	outbox, err := mediaOutboxDir()
+	if err != nil {
+		return "", fmt.Errorf("media outbox unavailable: %v", err)
+	}
+	abs, err := filepath.Abs(p) // also cleans any ".." segments
+	if err != nil {
+		return "", err
+	}
+	if !isWithinDir(outbox, abs) {
+		return "", fmt.Errorf("media files must be inside %s", outbox)
+	}
+	rel, err := filepath.Rel(outbox, abs)
+	if err != nil {
+		return "", err
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	current := outbox
+	for i, part := range parts {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			return "", err
+		}
+		mode := info.Mode()
+		last := i == len(parts)-1
+		if (last && !mode.IsRegular()) || (!last && !mode.IsDir()) {
+			return "", fmt.Errorf("media path must be a regular file, not a link or special file")
+		}
+	}
+	return abs, nil
+}
+
+// isWithinDir reports whether target is inside dir (not dir itself).
+func isWithinDir(dir, target string) bool {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absDir, absTarget)
+	if err != nil || rel == "." || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+var windowsReservedNames = map[string]bool{
+	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
+	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
+	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+// sanitizeFilename turns an untrusted name (for example a document name chosen
+// by the sender) into a single safe path component. It returns "" when nothing
+// usable is left.
+func sanitizeFilename(name string) string {
+	// Keep only the last path component, whatever the separator
+	name = strings.ReplaceAll(name, "\\", "/")
+	if idx := strings.LastIndex(name, "/"); idx >= 0 {
+		name = name[idx+1:]
+	}
+
+	var b strings.Builder
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f || strings.ContainsRune(`<>:"/\|?*`, r) {
+			b.WriteRune('_')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	// Leading dots would create hidden files or "..": trailing dots and spaces
+	// are silently dropped by Windows.
+	name = strings.Trim(b.String(), " .")
+
+	runes := []rune(name)
+	if len(runes) > 150 {
+		name = string(runes[:150])
+	}
+
+	stem := strings.ToUpper(strings.SplitN(name, ".", 2)[0])
+	if windowsReservedNames[stem] {
+		name = "_" + name
+	}
+	return name
+}
+
+// tightenStorePermissions restricts the store directory and its databases to
+// the current user. It is a no-op where the OS does not use Unix permissions.
+func tightenStorePermissions(logger waLog.Logger) {
+	if err := os.Chmod("store", 0700); err != nil {
+		logger.Warnf("Could not restrict permissions on store: %v", err)
+	}
+	matches, _ := filepath.Glob(filepath.Join("store", "*.db*"))
+	matches = append(matches, apiTokenFile)
+	for _, m := range matches {
+		if _, err := os.Stat(m); err != nil {
+			continue
+		}
+		if err := os.Chmod(m, 0600); err != nil {
+			logger.Warnf("Could not restrict permissions on %s: %v", m, err)
+		}
+	}
 }

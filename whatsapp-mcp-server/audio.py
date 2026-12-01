@@ -35,7 +35,7 @@ def convert_to_opus_ogg(input_file, output_file=None, bitrate="32k", sample_rate
     # Build the ffmpeg command
     cmd = [
         "ffmpeg",
-        "-i", input_file,
+        "-i", os.path.abspath(input_file),  # absolute path: never parsed as an ffmpeg option
         "-c:a", "libopus",
         "-b:a", bitrate,
         "-ar", str(sample_rate),
@@ -61,7 +61,7 @@ def convert_to_opus_ogg(input_file, output_file=None, bitrate="32k", sample_rate
         raise RuntimeError(f"Failed to convert audio. You likely need to install ffmpeg {e.stderr}")
 
 
-def convert_to_opus_ogg_temp(input_file, bitrate="32k", sample_rate=24000):
+def convert_to_opus_ogg_temp(input_file, bitrate="32k", sample_rate=24000, output_dir=None):
     """
     Convert an audio file to Opus format in an Ogg container and store in a temporary file.
     
@@ -77,8 +77,10 @@ def convert_to_opus_ogg_temp(input_file, bitrate="32k", sample_rate=24000):
         FileNotFoundError: If the input file doesn't exist
         RuntimeError: If the ffmpeg conversion fails
     """
-    # Create a temporary file with .ogg extension
-    temp_file = tempfile.NamedTemporaryFile(suffix=".ogg", delete=False)
+    # Create a temporary file with .ogg extension (in output_dir if given)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+    temp_file = tempfile.NamedTemporaryFile(suffix=".ogg", delete=False, dir=output_dir)
     temp_file.close()
     
     try:
