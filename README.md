@@ -14,6 +14,28 @@ Here's an example of what you can do when it's connected to Claude.
 
 > *Caution:* as with many MCP servers, the WhatsApp MCP is subject to [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/). This means that project injection could lead to private data exfiltration.
 
+## Security hardening (this fork)
+
+This fork adds the following protections on top of upstream:
+
+- **Bridge API locked down.** The Go bridge listens on `127.0.0.1:8080` only, and every request must carry `Authorization: Bearer <token>`, use `Content-Type: application/json` and have no `Origin` header. Other machines on your network and web pages open in your browser can no longer send messages or read files through it. The token is generated on first start in `whatsapp-bridge/store/api_token` (mode 0600), and the MCP server reads it from there automatically.
+- **Media outbox.** `send_file` and `send_audio_message` only send files from `whatsapp-bridge/store/outbox/`. Copy a file there before asking Claude to send it. Any other path is refused, so a prompt-injected agent cannot send `~/.ssh/id_rsa` or your databases to someone.
+- **No path traversal on download.** Names of received documents are reduced to a single safe file name, so a crafted name such as `../../.bashrc` cannot write outside `store/<chat>/`.
+- **Untrusted text is marked.** Message bodies are shown on one line between `<<` and `>>`, with newlines escaped, so a message cannot fake other lines like `From: Me: ...`. The tool descriptions tell the model to treat message text as data.
+- **Exact contact lookups.** `get_direct_chat_by_contact` matches the full number, so a partial number can no longer pick the wrong chat.
+- **Private storage.** `store/` is created with mode 0700 and files with 0600 (existing stores are tightened on start), and message text is no longer written to the bridge logs.
+
+Optional environment variables (set the same values for the bridge and the MCP server):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WHATSAPP_BRIDGE_TOKEN` | generated in `store/api_token` | Shared API token |
+| `WHATSAPP_MEDIA_DIR` | `whatsapp-bridge/store/outbox` | Folder files can be sent from (use an absolute path) |
+| `WHATSAPP_BRIDGE_ADDR` | `127.0.0.1:8080` | Bridge listen address (bridge only) |
+| `WHATSAPP_API_BASE_URL` | `http://127.0.0.1:8080/api` | Bridge URL (MCP server only) |
+
+Code changes cannot fully stop prompt injection. In your MCP client, **do not set `send_message`, `send_file` or `send_audio_message` to "always allow"**: confirm each send yourself.
+
 ## Installation
 
 ### Prerequisites
